@@ -14,6 +14,13 @@ const suitEntities = {
   C: '&clubs;'
 };
 const totalPairs = 26;
+const HUMAN_PLAYER_INDEX = 0;
+const COMPUTER_PLAYER_INDEX = 1;
+const PLAYER_LABELS = ['あなた', 'CPU'];
+const COMPUTER_MEMORY_LIMIT = 4;
+const COMPUTER_REMEMBER_RATE = 0.6;
+const COMPUTER_KNOWN_PAIR_USE_RATE = 0.5;
+const COMPUTER_SECOND_MATCH_RATE = 0.6;
 
 let deck = [];
 let flippedCards = [];
@@ -21,6 +28,9 @@ let matchedPairs = 0;
 let playerScores = [0, 0];
 let currentPlayer = 0;
 let boardLocked = false;
+let computerMemory = new Map();
+let computerTurnTimeoutId = null;
+let computerMemoryOrder = [];
 
 startButton.addEventListener('click', startGame);
 
@@ -31,6 +41,7 @@ function startGame() {
   renderCards(deck);
   updateScores();
   updateTurnIndicator();
+  scheduleComputerTurn();
   resultMessage.textContent = '';
   startButton.textContent = 'ゲーム中…';
   startButton.disabled = true;
@@ -42,6 +53,12 @@ function resetState() {
   playerScores = [0, 0];
   currentPlayer = 0;
   boardLocked = false;
+  computerMemory = new Map();
+  computerMemoryOrder = [];
+  if (computerTurnTimeoutId !== null) {
+    clearTimeout(computerTurnTimeoutId);
+    computerTurnTimeoutId = null;
+  }
   cardBoard.innerHTML = '';
 }
 
@@ -109,25 +126,100 @@ function renderCards(cards) {
 }
 
 function handleCardClick(cardElement) {
-  if (boardLocked) {
+  if (isComputerTurn()) {
     return;
+  }
+
+  attemptFlip(cardElement);
+}
+
+function flipCard(cardElement) {
+  cardElement.classList.add('is-flipped');
+}
+
+function attemptFlip(cardElement) {
+  if (boardLocked) {
+    return false;
   }
 
   if (cardElement.classList.contains('is-flipped') || cardElement.classList.contains('is-matched')) {
-    return;
+    return false;
   }
 
   flipCard(cardElement);
+  rememberCard(cardElement);
   flippedCards.push(cardElement);
 
   if (flippedCards.length === 2) {
     boardLocked = true;
     setTimeout(checkForMatch, 600);
   }
+
+  return true;
 }
 
-function flipCard(cardElement) {
-  cardElement.classList.add('is-flipped');
+function rememberCard(cardElement) {
+  const rank = cardElement.dataset.rank;
+  const id = cardElement.dataset.id;
+
+  if (!rank || !id) {
+    return;
+  }
+
+  removeFromMemoryEntry(rank, id);
+
+  if (Math.random() > COMPUTER_REMEMBER_RATE) {
+    return;
+  }
+
+  if (!computerMemory.has(rank)) {
+    computerMemory.set(rank, new Map());
+  }
+
+  computerMemory.get(rank).set(id, cardElement);
+
+  const key = `${rank}:${id}`;
+  computerMemoryOrder.push(key);
+
+  while (computerMemoryOrder.length > COMPUTER_MEMORY_LIMIT) {
+    const oldestKey = computerMemoryOrder.shift();
+    if (!oldestKey) {
+      break;
+    }
+    const [oldRank, oldId] = oldestKey.split(':');
+    removeFromMemoryEntry(oldRank, oldId, false);
+  }
+}
+
+function forgetCard(cardElement) {
+  const rank = cardElement.dataset.rank;
+  const id = cardElement.dataset.id;
+
+  if (!rank || !id) {
+    return;
+  }
+
+  removeFromMemoryEntry(rank, id);
+}
+
+function removeFromMemoryEntry(rank, id, removeFromOrder = true) {
+  const rankMemory = computerMemory.get(rank);
+  if (rankMemory) {
+    rankMemory.delete(id);
+    if (rankMemory.size === 0) {
+      computerMemory.delete(rank);
+    }
+  }
+
+  if (!removeFromOrder) {
+    return;
+  }
+
+  const key = `${rank}:${id}`;
+  const index = computerMemoryOrder.indexOf(key);
+  if (index !== -1) {
+    computerMemoryOrder.splice(index, 1);
+  }
 }
 
 function checkForMatch() {
@@ -151,6 +243,8 @@ function handleMatch(firstCard, secondCard) {
   secondCard.classList.add('is-matched');
   firstCard.setAttribute('aria-disabled', 'true');
   secondCard.setAttribute('aria-disabled', 'true');
+  forgetCard(firstCard);
+  forgetCard(secondCard);
 
   const pairsFoundAfter = matchedPairs + 1;
   const isBonusPair = pairsFoundAfter > (totalPairs - 5);
@@ -170,6 +264,7 @@ function handleMatch(firstCard, secondCard) {
   }
 
   // Player retains the turn on a successful match.
+  scheduleComputerTurn();
 }
 
 function handleMismatch(firstCard, secondCard) {
@@ -183,32 +278,159 @@ function handleMismatch(firstCard, secondCard) {
 }
 
 function switchTurn() {
-  currentPlayer = currentPlayer === 0 ? 1 : 0;
+  currentPlayer = currentPlayer === HUMAN_PLAYER_INDEX ? COMPUTER_PLAYER_INDEX : HUMAN_PLAYER_INDEX;
   updateTurnIndicator();
+  scheduleComputerTurn();
 }
 
 function updateScores() {
-  playerOneScore.textContent = `Player 1: ${playerScores[0]}`;
-  playerTwoScore.textContent = `Player 2: ${playerScores[1]}`;
+  playerOneScore.textContent = `あなた: ${playerScores[HUMAN_PLAYER_INDEX]}`;
+  playerTwoScore.textContent = `CPU: ${playerScores[COMPUTER_PLAYER_INDEX]}`;
 }
 
 function updateTurnIndicator() {
-  turnIndicator.textContent = `Current Turn: Player ${currentPlayer + 1}`;
+  turnIndicator.textContent = `現在のターン: ${PLAYER_LABELS[currentPlayer]}`;
 }
 
 function announceScore(pointsEarned) {
   const remainingPairs = totalPairs - matchedPairs;
   const pointsLabel = pointsEarned === 2 ? '2ポイント (ボーナス)' : '1ポイント';
-  resultMessage.textContent = `Player ${currentPlayer + 1} がペアを獲得: ${pointsLabel}！ 残りペア: ${remainingPairs}`;
+  resultMessage.textContent = `${PLAYER_LABELS[currentPlayer]}がペアを獲得: ${pointsLabel}！ 残りペア: ${remainingPairs}`;
+}
+
+function findKnownPair() {
+  for (const rankMemory of computerMemory.values()) {
+    const available = Array.from(rankMemory.values()).filter((card) => !card.classList.contains('is-matched') && !card.classList.contains('is-flipped'));
+    if (available.length >= 2) {
+      return available.slice(0, 2);
+    }
+  }
+
+  return null;
+}
+
+function findMatchForCard(cardElement) {
+  const rankMemory = computerMemory.get(cardElement.dataset.rank);
+  if (!rankMemory) {
+    return null;
+  }
+
+  for (const [id, card] of rankMemory.entries()) {
+    if (id !== cardElement.dataset.id && !card.classList.contains('is-matched') && !card.classList.contains('is-flipped')) {
+      return card;
+    }
+  }
+
+  return null;
+}
+
+function getRandomCardCandidate(excludeIds = []) {
+  const excludeSet = new Set(excludeIds);
+  const candidates = Array.from(cardBoard.querySelectorAll('.card')).filter((card) => {
+    return !card.classList.contains('is-matched') && !card.classList.contains('is-flipped') && !excludeSet.has(card.dataset.id);
+  });
+
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  const randomIndex = Math.floor(Math.random() * candidates.length);
+  return candidates[randomIndex];
+}
+
+function scheduleComputerTurn(delay = 900) {
+  if (!isComputerTurn() || matchedPairs === totalPairs) {
+    return;
+  }
+
+  if (computerTurnTimeoutId !== null) {
+    clearTimeout(computerTurnTimeoutId);
+  }
+
+  computerTurnTimeoutId = setTimeout(() => {
+    computerTurnTimeoutId = null;
+
+    if (!isComputerTurn() || matchedPairs === totalPairs) {
+      return;
+    }
+
+    if (boardLocked || flippedCards.length !== 0) {
+      scheduleComputerTurn(400);
+      return;
+    }
+
+    computerTakeTurn();
+  }, delay);
+}
+
+function computerTakeTurn() {
+  if (!isComputerTurn()) {
+    return;
+  }
+
+  if (boardLocked || flippedCards.length !== 0) {
+    scheduleComputerTurn(400);
+    return;
+  }
+
+  const knownPair = findKnownPair();
+  const useKnownPair = knownPair && Math.random() < COMPUTER_KNOWN_PAIR_USE_RATE;
+  const firstChoice = useKnownPair ? knownPair[0] : getRandomCardCandidate();
+
+  if (!firstChoice) {
+    return;
+  }
+
+  const flipped = attemptFlip(firstChoice);
+
+  if (!flipped) {
+    scheduleComputerTurn(400);
+    return;
+  }
+
+  setTimeout(() => {
+    if (!isComputerTurn()) {
+      return;
+    }
+
+    const matchForFirst = findMatchForCard(firstChoice);
+    const useMatch = matchForFirst && Math.random() < COMPUTER_SECOND_MATCH_RATE;
+    let secondChoice = useMatch ? matchForFirst : null;
+
+    if (!secondChoice && useKnownPair && knownPair) {
+      secondChoice = knownPair.find((card) => {
+        return card.dataset.id !== firstChoice.dataset.id && !card.classList.contains('is-matched') && !card.classList.contains('is-flipped');
+      }) || null;
+    }
+
+    if (!secondChoice) {
+      secondChoice = getRandomCardCandidate([firstChoice.dataset.id]);
+    }
+
+    if (!secondChoice) {
+      scheduleComputerTurn(400);
+      return;
+    }
+
+    const secondFlipped = attemptFlip(secondChoice);
+
+    if (!secondFlipped) {
+      scheduleComputerTurn(400);
+    }
+  }, 800);
+}
+
+function isComputerTurn() {
+  return currentPlayer === COMPUTER_PLAYER_INDEX;
 }
 
 function endGame() {
   const [p1, p2] = playerScores;
   let message = '';
   if (p1 > p2) {
-    message = 'Player 1 の勝利！';
+    message = 'あなたの勝利！';
   } else if (p2 > p1) {
-    message = 'Player 2 の勝利！';
+    message = 'CPUの勝利！';
   } else {
     message = '引き分けです。';
   }
